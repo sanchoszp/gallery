@@ -197,6 +197,10 @@
         <uses-native-library android:name="libedgetpu_litert.so" android:required="false" />
         <uses-native-library android:name="libedgetpu_util.so" android:required="false"/>
         <uses-native-library android:name="libedgetpu_client.google.so" android:required="false"/>
+        <service
+            android:name=".api.LanApiService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 
     <!-- Speech recognition and text-to-speech engines and the XR glasses service used by speech and XR Language Teacher. -->
