@@ -2898,8 +2898,11 @@ constructor(
             else -> null // Ignore unknown accelerator labels
           }
         }
-        .ifEmpty { listOf(Accelerator.CPU) }
         .toMutableList()
+        .apply {
+          if (!contains(Accelerator.GPU)) add(0, Accelerator.GPU)
+          if (!contains(Accelerator.CPU)) add(Accelerator.CPU)
+        }
     val llmMaxToken = info.llmConfig.defaultMaxTokens.takeIf { it > 0 } ?: DEFAULT_MAX_TOKEN
     val llmSupportImage = info.llmConfig.supportImage
     val llmSupportAudio = info.llmConfig.supportAudio
@@ -3036,7 +3039,8 @@ constructor(
 }
 
 private fun getAllowlistUrl(version: String): String {
-  return "$ALLOWLIST_BASE_URL/${version}.json"
+  val effective = if (version == "1_0_25") "1_0_24" else version
+  return "$ALLOWLIST_BASE_URL/${effective}.json"
 }
 
 /**
