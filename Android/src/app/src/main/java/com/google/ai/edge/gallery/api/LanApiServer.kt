@@ -7,6 +7,9 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
+import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import java.io.BufferedInputStream
@@ -48,6 +51,7 @@ class LanApiServer(
   private var activeModelPath: String? = null
   private var activeModelName: String? = null
   private var activeBackendName: String = "gpu"
+  private var activeSpeculative: Boolean = false
 
   fun start(): Int {
     val s = ServerSocket()
@@ -126,6 +130,7 @@ class LanApiServer(
       ?: models.first()
   }
 
+  @OptIn(ExperimentalApi::class)
   private fun getOrLoadEngine(modelFile: File, useCpu: Boolean, maxNumTokens: Int): Engine {
     val wantBackend = if (useCpu) "cpu" else "gpu"
     if (activeEngine != null && activeModelPath == modelFile.absolutePath && activeBackendName == wantBackend) {
@@ -135,6 +140,15 @@ class LanApiServer(
     activeEngine = null
     activeModelPath = null
     activeModelName = null
+    activeSpeculative = false
+
+    val supportsSpeculative = try {
+      ModelInfo.from(modelFile.absolutePath).use { info ->
+        info is ModelInfo.Llm && info.hasSpeculativeDecodingSupport()
+      }
+    } catch (_: Exception) {
+      false
+    }
 
     val backend = if (useCpu) Backend.CPU() else Backend.GPU()
     val cacheDir = ctx.getExternalFilesDir(null)?.absolutePath ?: ctx.cacheDir.absolutePath
@@ -146,14 +160,20 @@ class LanApiServer(
       maxNumTokens = maxNumTokens.coerceIn(1024, 8192),
       cacheDir = cacheDir,
     )
-    Log.i(TAG, "Loading ${modelFile.name} on $wantBackend (maxNumTokens=$maxNumTokens)...")
+    Log.i(TAG, "Loading ${modelFile.name} on $wantBackend (maxNumTokens=$maxNumTokens, speculative=$supportsSpeculative)...")
+    ExperimentalFlags.enableSpeculativeDecoding = supportsSpeculative
     val eng = Engine(cfg)
-    eng.initialize()
+    try {
+      eng.initialize()
+    } finally {
+      ExperimentalFlags.enableSpeculativeDecoding = false
+    }
     activeEngine = eng
     activeModelPath = modelFile.absolutePath
     activeModelName = modelFile.name
     activeBackendName = wantBackend
-    Log.i(TAG, "Loaded ${modelFile.name} on $wantBackend")
+    activeSpeculative = supportsSpeculative
+    Log.i(TAG, "Loaded ${modelFile.name} on $wantBackend (speculative=$supportsSpeculative)")
     return eng
   }
 
@@ -284,6 +304,7 @@ class LanApiServer(
           put("ok", true)
           put("loaded_model", activeModelName ?: JSONObject.NULL)
           put("backend", activeBackendName)
+          put("speculative_decoding", activeSpeculative)
           put("available_models", arr)
         }
         writeJson(out, 200, "OK", resp.toString())
