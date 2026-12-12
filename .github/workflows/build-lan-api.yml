@@ -18,16 +18,21 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Install Android SDK Platform 37
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install fixed debug keystore (update-in-place APK installs)
         run: |
-          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)
-          yes | "$SDKM" --licenses > /dev/null || true
-          echo "y" | "$SDKM" "platforms;android-37.0"
+          mkdir -p "$HOME/.android"
+          cp .github/signing/debug.keystore "$HOME/.android/debug.keystore"
+          ls -la "$HOME/.android/debug.keystore"
 
       - name: Build Debug APK
         working-directory: Android/src
         run: |
-          sed -i '/kotlin\.android/d' build.gradle.kts
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon
 
