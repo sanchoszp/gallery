@@ -2,6 +2,7 @@ package com.google.ai.edge.gallery.api
 
 import android.content.Context
 import android.util.Log
+import com.google.ai.edge.litertlm.ActivationDataType
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -52,6 +53,7 @@ class LanApiServer(
   private var activeModelName: String? = null
   private var activeBackendName: String = "gpu"
   private var activeSpeculative: Boolean = false
+  private var activeActivationType: String = "default"
 
   fun start(): Int {
     val s = ServerSocket()
@@ -152,28 +154,52 @@ class LanApiServer(
 
     val backend = if (useCpu) Backend.CPU() else Backend.GPU()
     val cacheDir = ctx.getExternalFilesDir(null)?.absolutePath ?: ctx.cacheDir.absolutePath
-    val cfg = EngineConfig(
-      modelPath = modelFile.absolutePath,
-      backend = backend,
-      visionBackend = null,
-      audioBackend = null,
-      maxNumTokens = maxNumTokens.coerceIn(1024, 8192),
-      cacheDir = cacheDir,
-    )
-    Log.i(TAG, "Loading ${modelFile.name} on $wantBackend (maxNumTokens=$maxNumTokens, speculative=$supportsSpeculative)...")
-    ExperimentalFlags.enableSpeculativeDecoding = supportsSpeculative
-    val eng = Engine(cfg)
-    try {
-      eng.initialize()
-    } finally {
-      ExperimentalFlags.enableSpeculativeDecoding = false
+    val clampedTokens = maxNumTokens.coerceIn(1024, 8192)
+    val tryFp32 = !useCpu
+
+    fun buildAndInit(actType: ActivationDataType?): Engine {
+      val cfg = EngineConfig(
+        modelPath = modelFile.absolutePath,
+        backend = backend,
+        visionBackend = null,
+        audioBackend = null,
+        maxNumTokens = clampedTokens,
+        cacheDir = cacheDir,
+        activationDataType = actType,
+      )
+      ExperimentalFlags.enableSpeculativeDecoding = supportsSpeculative
+      val e = Engine(cfg)
+      try {
+        e.initialize()
+      } finally {
+        ExperimentalFlags.enableSpeculativeDecoding = false
+      }
+      return e
     }
+
+    var usedActType = "default"
+    val eng = if (tryFp32) {
+      Log.i(TAG, "Loading ${modelFile.name} on $wantBackend with FLOAT32 activations (maxNumTokens=$clampedTokens, speculative=$supportsSpeculative)...")
+      try {
+        usedActType = "float32"
+        buildAndInit(ActivationDataType.FLOAT32)
+      } catch (e: Exception) {
+        Log.w(TAG, "FLOAT32 activation init failed (${e.message}), falling back to model default activations")
+        usedActType = "default"
+        buildAndInit(null)
+      }
+    } else {
+      Log.i(TAG, "Loading ${modelFile.name} on $wantBackend (maxNumTokens=$clampedTokens, speculative=$supportsSpeculative)...")
+      buildAndInit(null)
+    }
+
     activeEngine = eng
     activeModelPath = modelFile.absolutePath
     activeModelName = modelFile.name
     activeBackendName = wantBackend
     activeSpeculative = supportsSpeculative
-    Log.i(TAG, "Loaded ${modelFile.name} on $wantBackend (speculative=$supportsSpeculative)")
+    activeActivationType = usedActType
+    Log.i(TAG, "Loaded ${modelFile.name} on $wantBackend (activation=$usedActType, speculative=$supportsSpeculative)")
     return eng
   }
 
@@ -305,6 +331,7 @@ class LanApiServer(
           put("loaded_model", activeModelName ?: JSONObject.NULL)
           put("backend", activeBackendName)
           put("speculative_decoding", activeSpeculative)
+          put("activation_type", activeActivationType)
           put("available_models", arr)
         }
         writeJson(out, 200, "OK", resp.toString())
@@ -400,9 +427,9 @@ class LanApiServer(
       null
     }
 
-    val temperature = req.optDouble("temperature", 0.7).coerceIn(0.0, 2.0)
-    val topP = req.optDouble("top_p", 0.95).coerceIn(0.05, 1.0)
-    val topK = req.optInt("top_k", 64).coerceIn(1, 256)
+    val temperature = req.optDouble("temperature", 0.45).coerceIn(0.0, 2.0)
+    val topP = req.optDouble("top_p", 0.85).coerceIn(0.05, 1.0)
+    val topK = req.optInt("top_k", 40).coerceIn(1, 256)
     val maxTokens = if (req.has("max_tokens")) req.optInt("max_tokens", 512).coerceIn(16, 4096) else null
     val contextSize = req.optInt("max_context_tokens", 4096).coerceIn(1024, 8192)
     val useCpu = req.optString("backend", "gpu").equals("cpu", ignoreCase = true)
