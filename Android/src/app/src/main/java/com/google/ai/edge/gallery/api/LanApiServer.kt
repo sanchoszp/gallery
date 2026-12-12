@@ -1,18 +1,24 @@
 package com.google.ai.edge.gallery.api
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
 import com.google.ai.edge.litertlm.ActivationDataType
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
-import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -30,13 +36,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Lightweight OpenAI-compatible LAN HTTP API server (port 8770) running LiteRT-LM on Adreno GPU.
+ * Lightweight OpenAI-compatible Multimodal LAN HTTP API server (port 8770) running LiteRT-LM on Adreno GPU.
+ *
+ * v5-multimodal features:
+ *   - Native Vision (visionBackend = GPU, Content.ImageBytes with auto-resize & PNG normalize)
+ *   - Native Audio Input (audioBackend = CPU, Content.AudioBytes 16 kHz mono WAV)
+ *   - Native Thinking / Reasoning Mode (ThinkingConfig + extraContext + channels["thought"])
+ *   - Dedicated Audio Transcription endpoint (POST /v1/audio/transcriptions)
+ *   - Optional KV-Cache Session Reuse (session_id / reset_session / POST /v1/sessions/reset)
+ *   - FLOAT32 GPU activations (with automatic fallback) + Speculative Decoding
  *
  * Endpoints:
- *   GET  /health               -> server & loaded model status
- *   GET  /v1/models            -> list of downloaded .litertlm / .task models on the phone
- *   POST /v1/chat/completions  -> OpenAI-compatible chat completion (GPU default, keeps NPU free)
- *   POST /unload               -> close LiteRT-LM Engine and free GPU/RAM immediately
+ *   GET  /health                   -> server, multimodal capabilities & loaded model status
+ *   GET  /v1/models                -> list of downloaded .litertlm / .task models on the phone
+ *   POST /v1/chat/completions      -> OpenAI-compatible multimodal chat completion
+ *   POST /v1/audio/transcriptions  -> local speech-to-text via Gemma 4 native audio encoder
+ *   POST /v1/sessions/reset        -> clear cached KV-cache conversation session
+ *   POST /unload                   -> close LiteRT-LM Engine and free GPU/RAM immediately
  */
 class LanApiServer(
   private val ctx: Context,
@@ -54,6 +70,15 @@ class LanApiServer(
   private var activeBackendName: String = "gpu"
   private var activeSpeculative: Boolean = false
   private var activeActivationType: String = "default"
+  private var activeVision: Boolean = false
+  private var activeAudio: Boolean = false
+  private var activeMaxImages: Int = 0
+
+  // Optional warm KV-cache conversation reuse for low-latency multi-turn chat
+  private var cachedConv: Conversation? = null
+  private var cachedSessionId: String? = null
+  private var cachedSessionSig: String? = null
+  private var cachedTurnCount: Int = 0
 
   fun start(): Int {
     val s = ServerSocket()
@@ -63,7 +88,7 @@ class LanApiServer(
     running.set(true)
     Thread({ acceptLoop(s) }, "gallery-api-accept").apply { isDaemon = true }.start()
     val url = lanUrl()
-    Log.i(TAG, "LAN OpenAI API listening on $url")
+    Log.i(TAG, "LAN OpenAI API ($API_VERSION) listening on $url")
     onStatus(url)
     return s.localPort
   }
@@ -76,12 +101,33 @@ class LanApiServer(
     unloadEngine()
   }
 
+  private fun clearCachedSessionLocked() {
+    runCatching { cachedConv?.close() }
+    cachedConv = null
+    cachedSessionId = null
+    cachedSessionSig = null
+    cachedTurnCount = 0
+  }
+
+  fun resetSession() {
+    synchronized(engineLock) {
+      clearCachedSessionLocked()
+      Log.i(TAG, "Cached KV-cache session cleared")
+    }
+  }
+
   fun unloadEngine() {
     synchronized(engineLock) {
+      clearCachedSessionLocked()
       runCatching { activeEngine?.close() }
       activeEngine = null
       activeModelPath = null
       activeModelName = null
+      activeVision = false
+      activeAudio = false
+      activeMaxImages = 0
+      activeSpeculative = false
+      activeActivationType = "default"
       Log.i(TAG, "LiteRT-LM Engine unloaded (RAM/GPU freed)")
     }
   }
@@ -119,12 +165,10 @@ class LanApiServer(
     if (q.isNotEmpty() && q != "default" && q != "auto") {
       models.firstOrNull { it.name.lowercase(Locale.US) == q }?.let { return it }
       models.firstOrNull { it.name.lowercase(Locale.US).contains(q) }?.let { return it }
-      // Match e.g. "gemma-4-e4b" against "gemma-4-E4B-it.litertlm"
       val normQ = q.replace("_", "-")
       models.firstOrNull { it.name.lowercase(Locale.US).replace("_", "-").contains(normQ) }
         ?.let { return it }
     }
-    // Default preference: Gemma 4 E4B -> Gemma 4 E2B -> any .litertlm -> first available
     return models.firstOrNull { it.name.lowercase(Locale.US).contains("gemma-4-e4b") }
       ?: models.firstOrNull { it.name.lowercase(Locale.US).contains("e4b") }
       ?: models.firstOrNull { it.name.lowercase(Locale.US).contains("gemma-4") }
@@ -132,17 +176,30 @@ class LanApiServer(
       ?: models.first()
   }
 
+  private data class InitAttempt(
+    val label: String,
+    val vision: Backend?,
+    val audio: Backend?,
+    val maxImages: Int?,
+    val actType: ActivationDataType?,
+    val actLabel: String,
+  )
+
   @OptIn(ExperimentalApi::class)
   private fun getOrLoadEngine(modelFile: File, useCpu: Boolean, maxNumTokens: Int): Engine {
     val wantBackend = if (useCpu) "cpu" else "gpu"
     if (activeEngine != null && activeModelPath == modelFile.absolutePath && activeBackendName == wantBackend) {
       return activeEngine!!
     }
+    clearCachedSessionLocked()
     runCatching { activeEngine?.close() }
     activeEngine = null
     activeModelPath = null
     activeModelName = null
     activeSpeculative = false
+    activeVision = false
+    activeAudio = false
+    activeMaxImages = 0
 
     val supportsSpeculative = try {
       ModelInfo.from(modelFile.absolutePath).use { info ->
@@ -155,52 +212,69 @@ class LanApiServer(
     val backend = if (useCpu) Backend.CPU() else Backend.GPU()
     val cacheDir = ctx.getExternalFilesDir(null)?.absolutePath ?: ctx.cacheDir.absolutePath
     val clampedTokens = maxNumTokens.coerceIn(1024, 8192)
-    val tryFp32 = !useCpu
 
-    fun buildAndInit(actType: ActivationDataType?): Engine {
-      val cfg = EngineConfig(
-        modelPath = modelFile.absolutePath,
-        backend = backend,
-        visionBackend = null,
-        audioBackend = null,
-        maxNumTokens = clampedTokens,
-        cacheDir = cacheDir,
-        activationDataType = actType,
+    val attempts = if (!useCpu) {
+      listOf(
+        InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+vision+audio+default", Backend.GPU(), Backend.CPU(), 4, null, "default"),
+        InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+vision+default", Backend.GPU(), null, 4, null, "default"),
+        InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+text+default", null, null, null, null, "default"),
       )
-      ExperimentalFlags.enableSpeculativeDecoding = supportsSpeculative
-      val e = Engine(cfg)
-      try {
-        e.initialize()
-      } finally {
-        ExperimentalFlags.enableSpeculativeDecoding = false
-      }
-      return e
-    }
-
-    var usedActType = "default"
-    val eng = if (tryFp32) {
-      Log.i(TAG, "Loading ${modelFile.name} on $wantBackend with FLOAT32 activations (maxNumTokens=$clampedTokens, speculative=$supportsSpeculative)...")
-      try {
-        usedActType = "float32"
-        buildAndInit(ActivationDataType.FLOAT32)
-      } catch (e: Exception) {
-        Log.w(TAG, "FLOAT32 activation init failed (${e.message}), falling back to model default activations")
-        usedActType = "default"
-        buildAndInit(null)
-      }
     } else {
-      Log.i(TAG, "Loading ${modelFile.name} on $wantBackend (maxNumTokens=$clampedTokens, speculative=$supportsSpeculative)...")
-      buildAndInit(null)
+      listOf(
+        InitAttempt("cpu+vision+audio", Backend.CPU(), Backend.CPU(), 4, null, "default"),
+        InitAttempt("cpu+text", null, null, null, null, "default"),
+      )
     }
 
-    activeEngine = eng
-    activeModelPath = modelFile.absolutePath
-    activeModelName = modelFile.name
-    activeBackendName = wantBackend
-    activeSpeculative = supportsSpeculative
-    activeActivationType = usedActType
-    Log.i(TAG, "Loaded ${modelFile.name} on $wantBackend (activation=$usedActType, speculative=$supportsSpeculative)")
-    return eng
+    var lastErr: Exception? = null
+    for (a in attempts) {
+      try {
+        Log.i(TAG, "Trying ${modelFile.name} [${a.label}] (maxNumTokens=$clampedTokens, speculative=$supportsSpeculative)...")
+        val cfg = EngineConfig(
+          modelPath = modelFile.absolutePath,
+          backend = backend,
+          visionBackend = a.vision,
+          audioBackend = a.audio,
+          maxNumTokens = clampedTokens,
+          maxNumImages = a.maxImages,
+          cacheDir = cacheDir,
+          activationDataType = a.actType,
+        )
+        ExperimentalFlags.enableSpeculativeDecoding = supportsSpeculative
+        val e = Engine(cfg)
+        try {
+          e.initialize()
+        } catch (initEx: Exception) {
+          runCatching { e.close() }
+          throw initEx
+        } finally {
+          ExperimentalFlags.enableSpeculativeDecoding = false
+        }
+
+        activeEngine = e
+        activeModelPath = modelFile.absolutePath
+        activeModelName = modelFile.name
+        activeBackendName = wantBackend
+        activeSpeculative = supportsSpeculative
+        activeActivationType = a.actLabel
+        activeVision = a.vision != null
+        activeAudio = a.audio != null
+        activeMaxImages = a.maxImages ?: 0
+        Log.i(
+          TAG,
+          "Loaded ${modelFile.name} [${a.label}] (vision=$activeVision, audio=$activeAudio, activation=$activeActivationType, speculative=$activeSpeculative)",
+        )
+        return e
+      } catch (e: Exception) {
+        lastErr = e
+        Log.w(TAG, "Init [${a.label}] failed: ${e.message}")
+      }
+    }
+
+    throw lastErr ?: IllegalStateException("Failed to initialize LiteRT-LM Engine")
   }
 
   private fun acceptLoop(s: ServerSocket) {
@@ -239,7 +313,7 @@ class LanApiServer(
 
   private fun readBody(inp: BufferedInputStream, contentLength: Long): ByteArray {
     if (contentLength <= 0L) return ByteArray(0)
-    val maxBytes = 8L * 1024L * 1024L
+    val maxBytes = 24L * 1024L * 1024L
     val toRead = minOf(contentLength, maxBytes).toInt()
     val out = ByteArray(toRead)
     var offset = 0
@@ -263,24 +337,120 @@ class LanApiServer(
     out.flush()
   }
 
-  private fun extractMessageText(msgObj: JSONObject): String {
-    val content = msgObj.opt("content") ?: return ""
-    if (content is String) return content
+  private data class ParsedTurn(
+    val role: String,
+    val text: String,
+    val imagesPng: List<ByteArray>,
+    val audiosWav: List<ByteArray>,
+  ) {
+    fun hasMedia(): Boolean = imagesPng.isNotEmpty() || audiosWav.isNotEmpty()
+    fun isEmpty(): Boolean = text.isEmpty() && imagesPng.isEmpty() && audiosWav.isEmpty()
+  }
+
+  private fun decodeBase64Payload(raw: String): ByteArray? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val b64 = if (trimmed.startsWith("data:", ignoreCase = true)) {
+      val comma = trimmed.indexOf(',')
+      if (comma < 0) return null
+      trimmed.substring(comma + 1)
+    } else {
+      trimmed
+    }
+    return try {
+      Base64.decode(b64, Base64.DEFAULT)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun normalizeImageToPng(rawBytes: ByteArray): ByteArray? {
+    val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+    return try {
+      val maxDim = 1024
+      val w = bmp.width
+      val h = bmp.height
+      val scaled = if (w > maxDim || h > maxDim) {
+        val ratio = maxDim.toFloat() / maxOf(w, h).toFloat()
+        val nw = maxOf(1, (w * ratio).toInt())
+        val nh = maxOf(1, (h * ratio).toInt())
+        Bitmap.createScaledBitmap(bmp, nw, nh, true)
+      } else {
+        bmp
+      }
+      try {
+        val baos = ByteArrayOutputStream(65536)
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
+        baos.toByteArray()
+      } finally {
+        if (scaled !== bmp) scaled.recycle()
+      }
+    } finally {
+      bmp.recycle()
+    }
+  }
+
+  private fun parseMessageTurn(msgObj: JSONObject): ParsedTurn {
+    val role = msgObj.optString("role", "user").lowercase(Locale.US)
+    val content = msgObj.opt("content") ?: return ParsedTurn(role, "", emptyList(), emptyList())
+    if (content is String) {
+      return ParsedTurn(role, content.trim(), emptyList(), emptyList())
+    }
     if (content is JSONArray) {
       val sb = StringBuilder()
+      val imgs = ArrayList<ByteArray>()
+      val audios = ArrayList<ByteArray>()
       for (i in 0 until content.length()) {
         val part = content.optJSONObject(i) ?: continue
-        if (part.optString("type") == "text") {
-          val t = part.optString("text", "")
-          if (t.isNotEmpty()) {
-            if (sb.isNotEmpty()) sb.append("\n")
-            sb.append(t)
+        when (part.optString("type", "").lowercase(Locale.US)) {
+          "text", "input_text" -> {
+            val t = part.optString("text", "")
+            if (t.isNotEmpty()) {
+              if (sb.isNotEmpty()) sb.append("\n")
+              sb.append(t)
+            }
+          }
+          "image_url", "input_image" -> {
+            val urlStr = when (val iu = part.opt("image_url")) {
+              is JSONObject -> iu.optString("url", "")
+              is String -> iu
+              else -> part.optString("url", "")
+            }
+            val raw = decodeBase64Payload(urlStr)
+            if (raw != null && raw.isNotEmpty()) {
+              val png = normalizeImageToPng(raw)
+              if (png != null && png.isNotEmpty()) {
+                imgs.add(png)
+              }
+            }
+          }
+          "input_audio", "audio" -> {
+            val ia = part.optJSONObject("input_audio")
+            val dataStr = ia?.optString("data", "") ?: part.optString("data", "")
+            val raw = decodeBase64Payload(dataStr)
+            if (raw != null && raw.isNotEmpty()) {
+              audios.add(raw)
+            }
           }
         }
       }
-      return sb.toString()
+      return ParsedTurn(role, sb.toString().trim(), imgs, audios)
     }
-    return content.toString()
+    return ParsedTurn(role, content.toString().trim(), emptyList(), emptyList())
+  }
+
+  private fun buildContentsForTurn(turn: ParsedTurn): Contents {
+    val items = ArrayList<Content>()
+    for (img in turn.imagesPng) {
+      items.add(Content.ImageBytes(img))
+    }
+    for (aud in turn.audiosWav) {
+      items.add(Content.AudioBytes(aud))
+    }
+    if (turn.text.isNotEmpty()) {
+      items.add(Content.Text(turn.text))
+    }
+    return Contents.of(items)
   }
 
   private fun handleClient(client: Socket) {
@@ -295,6 +465,7 @@ class LanApiServer(
     val path = parts[1].substringBefore('?')
 
     var contentLength = 0L
+    var contentType = ""
     while (true) {
       val line = readAsciiLine(inp) ?: return
       if (line.isEmpty()) break
@@ -304,6 +475,8 @@ class LanApiServer(
         val v = line.substring(colon + 1).trim()
         if (k.equals("Content-Length", ignoreCase = true)) {
           contentLength = v.toLongOrNull() ?: 0L
+        } else if (k.equals("Content-Type", ignoreCase = true)) {
+          contentType = v.lowercase(Locale.US)
         }
       }
     }
@@ -328,10 +501,15 @@ class LanApiServer(
         models.forEach { arr.put(it.name) }
         val resp = JSONObject().apply {
           put("ok", true)
+          put("api_version", API_VERSION)
           put("loaded_model", activeModelName ?: JSONObject.NULL)
           put("backend", activeBackendName)
+          put("vision", activeVision)
+          put("audio", activeAudio)
+          put("max_images", activeMaxImages)
           put("speculative_decoding", activeSpeculative)
           put("activation_type", activeActivationType)
+          put("active_session_id", cachedSessionId ?: JSONObject.NULL)
           put("available_models", arr)
         }
         writeJson(out, 200, "OK", resp.toString())
@@ -363,14 +541,126 @@ class LanApiServer(
         writeJson(out, 200, "OK", JSONObject().put("ok", true).put("unloaded", true).toString())
       }
 
+      method == "POST" && path == "/v1/sessions/reset" -> {
+        resetSession()
+        writeJson(out, 200, "OK", JSONObject().put("ok", true).put("reset", true).toString())
+      }
+
       method == "POST" && path == "/v1/chat/completions" -> {
         handleChatCompletions(bodyBytes, out)
+      }
+
+      method == "POST" && path == "/v1/audio/transcriptions" -> {
+        handleAudioTranscriptions(bodyBytes, contentType, out)
       }
 
       else -> {
         writeJson(out, 404, "Not Found", JSONObject().put("error", "not found: $path").toString())
       }
     }
+  }
+
+  private fun handleAudioTranscriptions(bodyBytes: ByteArray, contentType: String, out: OutputStream) {
+    val wavBytes: ByteArray
+    val promptText: String
+    val requestedModel: String
+    val useCpu: Boolean
+
+    if (contentType.contains("application/json")) {
+      val req = try {
+        JSONObject(String(bodyBytes, Charsets.UTF_8))
+      } catch (e: Exception) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "invalid JSON: ${e.message}").toString())
+        return
+      }
+      val b64 = req.optString("audio_base64", req.optString("audio", ""))
+      val decoded = decodeBase64Payload(b64)
+      if (decoded == null || decoded.isEmpty()) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "audio_base64 (16kHz mono WAV) is required").toString())
+        return
+      }
+      wavBytes = decoded
+      val lang = req.optString("language", "ru").trim()
+      val customPrompt = req.optString("prompt", "").trim()
+      promptText = if (customPrompt.isNotEmpty()) {
+        customPrompt
+      } else if (lang.equals("ru", ignoreCase = true)) {
+        "Точно транскрибируй речь из этого аудио на русском языке. Верни ТОЛЬКО распознанный текст без кавычек и комментариев. Если речи нет, верни пустую строку."
+      } else {
+        "Transcribe the speech in this audio accurately. Return ONLY the transcribed text without quotes or commentary."
+      }
+      requestedModel = req.optString("model", "")
+      useCpu = req.optString("backend", "gpu").equals("cpu", ignoreCase = true)
+    } else {
+      if (bodyBytes.size < 44) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "WAV body too small").toString())
+        return
+      }
+      wavBytes = bodyBytes
+      promptText = "Точно транскрибируй речь из этого аудио на русском языке. Верни ТОЛЬКО распознанный текст без кавычек и комментариев. Если речи нет, верни пустую строку."
+      requestedModel = ""
+      useCpu = false
+    }
+
+    val modelFile = pickModelFile(requestedModel)
+    if (modelFile == null) {
+      writeJson(
+        out,
+        404,
+        "Not Found",
+        JSONObject().put("error", "No downloaded .litertlm or .task model found in AI Edge Gallery").toString(),
+      )
+      return
+    }
+
+    val t0 = System.currentTimeMillis()
+    val text = try {
+      synchronized(engineLock) {
+        val engine = getOrLoadEngine(modelFile, useCpu = useCpu, maxNumTokens = 4096)
+        if (!activeAudio) {
+          writeJson(
+            out,
+            400,
+            "Bad Request",
+            JSONObject().put("error", "Loaded model ${modelFile.name} does not have audioBackend enabled").toString(),
+          )
+          return
+        }
+        val conv = engine.createConversation(
+          ConversationConfig(
+            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.05),
+            extraContext = mapOf("enable_thinking" to false),
+            maxOutputToken = 256,
+            thinkingConfig = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+          )
+        )
+        try {
+          val contents = Contents.of(listOf(Content.AudioBytes(wavBytes), Content.Text(promptText)))
+          val msg = conv.sendMessage(contents)
+          msg.toString().trim()
+        } finally {
+          runCatching { conv.close() }
+        }
+      }
+    } catch (e: Exception) {
+      Log.e(TAG, "Audio transcription failed", e)
+      writeJson(
+        out,
+        500,
+        "Internal Server Error",
+        JSONObject().put("error", "${e.javaClass.simpleName}: ${e.message}").toString(),
+      )
+      return
+    }
+
+    val dtMs = System.currentTimeMillis() - t0
+    Log.i(TAG, "audio/transcriptions (${modelFile.name}) -> ${text.length} chars in ${dtMs}ms")
+    val resp = JSONObject().apply {
+      put("text", text)
+      put("model", modelFile.name)
+      put("elapsed_ms", dtMs)
+    }
+    writeJson(out, 200, "OK", resp.toString())
   }
 
   private fun handleChatCompletions(bodyBytes: ByteArray, out: OutputStream) {
@@ -400,16 +690,15 @@ class LanApiServer(
     }
 
     val systemParts = ArrayList<String>()
-    val turns = ArrayList<Pair<String, String>>()
+    val turns = ArrayList<ParsedTurn>()
     for (i in 0 until messagesArr.length()) {
       val m = messagesArr.optJSONObject(i) ?: continue
-      val role = m.optString("role", "user").lowercase(Locale.US)
-      val text = extractMessageText(m).trim()
-      if (text.isEmpty()) continue
-      if (role == "system") {
-        systemParts.add(text)
+      val parsed = parseMessageTurn(m)
+      if (parsed.isEmpty()) continue
+      if (parsed.role == "system") {
+        if (parsed.text.isNotEmpty()) systemParts.add(parsed.text)
       } else {
-        turns.add(role to text)
+        turns.add(parsed)
       }
     }
     if (turns.isEmpty()) {
@@ -418,14 +707,19 @@ class LanApiServer(
     }
 
     val lastTurn = turns.removeAt(turns.lastIndex)
-    val initialMessages = turns.map { (role, text) ->
-      if (role == "assistant" || role == "model") Message.model(text) else Message.user(text)
+    val initialMessages = turns.mapNotNull { t ->
+      if (t.text.isEmpty() && !t.hasMedia()) {
+        null
+      } else if (t.role == "assistant" || t.role == "model") {
+        Message.model(t.text)
+      } else if (t.text.isNotEmpty()) {
+        Message.user(t.text)
+      } else {
+        null
+      }
     }
-    val systemInstruction = if (systemParts.isNotEmpty()) {
-      Contents.of(systemParts.joinToString("\n\n"))
-    } else {
-      null
-    }
+    val systemText = systemParts.joinToString("\n\n")
+    val systemInstruction = if (systemText.isNotEmpty()) Contents.of(systemText) else null
 
     val temperature = req.optDouble("temperature", 0.45).coerceIn(0.0, 2.0)
     val topP = req.optDouble("top_p", 0.85).coerceIn(0.05, 1.0)
@@ -434,27 +728,104 @@ class LanApiServer(
     val contextSize = req.optInt("max_context_tokens", 4096).coerceIn(1024, 8192)
     val useCpu = req.optString("backend", "gpu").equals("cpu", ignoreCase = true)
 
+    val enableThinking = req.optBoolean("enable_thinking", false)
+    val thinkingBudget = if (enableThinking) {
+      req.optInt("thinking_budget", 1024).coerceIn(64, 4096)
+    } else {
+      0
+    }
+
+    val sessionId = req.optString("session_id", "").trim()
+    val resetRequested = req.optBoolean("reset_session", false)
+
     val t0 = System.currentTimeMillis()
-    val replyText = try {
+    var replyText = ""
+    var thoughtText = ""
+
+    try {
       synchronized(engineLock) {
         val engine = getOrLoadEngine(modelFile, useCpu = useCpu, maxNumTokens = contextSize)
-        val conv = engine.createConversation(
-          ConversationConfig(
-            samplerConfig = SamplerConfig(
-              topK = topK,
-              topP = topP,
-              temperature = temperature,
-            ),
-            systemInstruction = systemInstruction,
-            initialMessages = initialMessages,
+
+        if (lastTurn.imagesPng.isNotEmpty() && !activeVision) {
+          writeJson(
+            out,
+            400,
+            "Bad Request",
+            JSONObject().put("error", "Model ${modelFile.name} initialized without visionBackend; cannot process image_url").toString(),
           )
-        )
-        try {
-          val msg = conv.sendMessage(lastTurn.second, maxOutputToken = maxTokens)
-          msg.toString().trim()
-        } finally {
-          runCatching { conv.close() }
+          return
         }
+        if (lastTurn.audiosWav.isNotEmpty() && !activeAudio) {
+          writeJson(
+            out,
+            400,
+            "Bad Request",
+            JSONObject().put("error", "Model ${modelFile.name} initialized without audioBackend; cannot process input_audio").toString(),
+          )
+          return
+        }
+
+        val lastContents = buildContentsForTurn(lastTurn)
+        val wantReuse = sessionId.isNotEmpty() && !lastTurn.hasMedia()
+        val sessionSig = "${modelFile.absolutePath}|$activeBackendName|${systemText.hashCode()}|$enableThinking|$thinkingBudget"
+
+        fun runFreshConversation(): Message {
+          val conv = engine.createConversation(
+            ConversationConfig(
+              samplerConfig = SamplerConfig(
+                topK = topK,
+                topP = topP,
+                temperature = temperature,
+              ),
+              systemInstruction = systemInstruction,
+              initialMessages = initialMessages,
+              extraContext = mapOf("enable_thinking" to enableThinking),
+              maxOutputToken = maxTokens,
+              thinkingConfig = ThinkingConfig(
+                enableThinking = enableThinking,
+                thinkingTokenBudget = thinkingBudget,
+              ),
+            )
+          )
+          if (wantReuse) {
+            clearCachedSessionLocked()
+            val msg = try {
+              conv.sendMessage(lastContents)
+            } catch (e: Exception) {
+              runCatching { conv.close() }
+              throw e
+            }
+            cachedConv = conv
+            cachedSessionId = sessionId
+            cachedSessionSig = sessionSig
+            cachedTurnCount = 1
+            return msg
+          } else {
+            return try {
+              conv.sendMessage(lastContents)
+            } finally {
+              runCatching { conv.close() }
+            }
+          }
+        }
+
+        val msg = if (wantReuse && !resetRequested && cachedConv != null && cachedSessionId == sessionId && cachedSessionSig == sessionSig && cachedTurnCount < 16) {
+          try {
+            val m = cachedConv!!.sendMessage(lastContents)
+            cachedTurnCount += 1
+            m
+          } catch (e: Exception) {
+            Log.w(TAG, "Cached session [$sessionId] failed (${e.message}), rebuilding fresh conversation")
+            clearCachedSessionLocked()
+            runFreshConversation()
+          }
+        } else {
+          if (resetRequested) clearCachedSessionLocked()
+          runFreshConversation()
+        }
+
+        replyText = msg.toString().trim()
+        thoughtText = runCatching { msg.channels["thought"]?.trim().orEmpty() }.getOrDefault("")
       }
     } catch (e: Exception) {
       Log.e(TAG, "Inference failed", e)
@@ -468,11 +839,21 @@ class LanApiServer(
     }
 
     val dtMs = System.currentTimeMillis() - t0
-    Log.i(TAG, "chat/completions (${modelFile.name}) -> ${replyText.length} chars in ${dtMs}ms")
+    Log.i(
+      TAG,
+      "chat/completions (${modelFile.name}, imgs=${lastTurn.imagesPng.size}, aud=${lastTurn.audiosWav.size}, think=$enableThinking) -> ${replyText.length} chars (+${thoughtText.length} thought) in ${dtMs}ms",
+    )
 
+    val msgJson = JSONObject().apply {
+      put("role", "assistant")
+      put("content", replyText)
+      if (thoughtText.isNotEmpty()) {
+        put("reasoning_content", thoughtText)
+      }
+    }
     val choice = JSONObject().apply {
       put("index", 0)
-      put("message", JSONObject().put("role", "assistant").put("content", replyText))
+      put("message", msgJson)
       put("finish_reason", "stop")
     }
     val resp = JSONObject().apply {
@@ -480,6 +861,7 @@ class LanApiServer(
       put("object", "chat.completion")
       put("created", System.currentTimeMillis() / 1000L)
       put("model", modelFile.name)
+      put("elapsed_ms", dtMs)
       put("choices", JSONArray().put(choice))
     }
     writeJson(out, 200, "OK", resp.toString())
@@ -487,6 +869,7 @@ class LanApiServer(
 
   companion object {
     private const val TAG = "GalleryLanApi"
+    const val API_VERSION = "v5-multimodal"
     const val DEFAULT_PORT = 8770
 
     fun detectLanIp(): String? {
