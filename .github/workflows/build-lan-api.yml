@@ -18,16 +18,16 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Accept Android SDK licenses
+      - name: Install Android SDK Platform 37
         run: |
           SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)
-          if [ -n "$SDKM" ]; then
-            yes | "$SDKM" --licenses > /dev/null || true
-          fi
+          yes | "$SDKM" --licenses > /dev/null || true
+          echo "y" | "$SDKM" "platforms;android-37.0"
 
       - name: Build Debug APK
         working-directory: Android/src
         run: |
+          sed -i '/kotlin\.android/d' build.gradle.kts
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon
 
