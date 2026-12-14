@@ -3,6 +3,10 @@ package com.google.ai.edge.gallery.api
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.util.Base64
 import android.util.Log
 import com.google.ai.edge.litertlm.ActivationDataType
@@ -22,6 +26,7 @@ import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -61,7 +66,15 @@ class LanApiServer(
 ) {
   private var serverSocket: ServerSocket? = null
   private val running = AtomicBoolean(false)
-  private val workers = Executors.newFixedThreadPool(4)
+  private val workers = Executors.newFixedThreadPool(8)
+
+  // Native Android Audio Speaker (v6): Voice (AudioTrack) + Music (MediaPlayer) with auto-ducking
+  private val voiceLock = Any()
+  private val musicLock = Any()
+  @Volatile private var musicPlayer: MediaPlayer? = null
+  @Volatile private var musicVolume: Float = 0.70f
+  @Volatile private var musicPaused: Boolean = false
+  @Volatile private var voicePlayingCount: Int = 0
 
   private val engineLock = Any()
   private var activeEngine: Engine? = null
@@ -97,6 +110,7 @@ class LanApiServer(
     running.set(false)
     runCatching { serverSocket?.close() }
     serverSocket = null
+    stopMusicPlayback()
     workers.shutdownNow()
     unloadEngine()
   }
@@ -313,7 +327,7 @@ class LanApiServer(
 
   private fun readBody(inp: BufferedInputStream, contentLength: Long): ByteArray {
     if (contentLength <= 0L) return ByteArray(0)
-    val maxBytes = 24L * 1024L * 1024L
+    val maxBytes = 128L * 1024L * 1024L
     val toRead = minOf(contentLength, maxBytes).toInt()
     val out = ByteArray(toRead)
     var offset = 0
@@ -462,7 +476,9 @@ class LanApiServer(
     val parts = reqLine.split(" ")
     if (parts.size < 2) return
     val method = parts[0].uppercase(Locale.US)
-    val path = parts[1].substringBefore('?')
+    val rawTarget = parts[1]
+    val path = rawTarget.substringBefore('?')
+    val queryStr = rawTarget.substringAfter('?', "")
 
     var contentLength = 0L
     var contentType = ""
@@ -506,6 +522,7 @@ class LanApiServer(
           put("backend", activeBackendName)
           put("vision", activeVision)
           put("audio", activeAudio)
+          put("audio_speaker", true)
           put("max_images", activeMaxImages)
           put("speculative_decoding", activeSpeculative)
           put("activation_type", activeActivationType)
@@ -552,6 +569,37 @@ class LanApiServer(
 
       method == "POST" && path == "/v1/audio/transcriptions" -> {
         handleAudioTranscriptions(bodyBytes, contentType, out)
+      }
+
+      method == "POST" && path == "/v1/audio/play" -> {
+        handleAudioPlay(bodyBytes, contentType, queryStr, out)
+      }
+
+      method == "POST" && path == "/v1/audio/music/play" -> {
+        handleMusicPlay(bodyBytes, contentType, queryStr, out)
+      }
+
+      method == "POST" && path == "/v1/audio/music/stop" -> {
+        stopMusicPlayback()
+        writeJson(out, 200, "OK", JSONObject().put("ok", true).put("playing", false).toString())
+      }
+
+      method == "POST" && path == "/v1/audio/music/pause" -> {
+        pauseMusicPlayback()
+        writeJson(out, 200, "OK", JSONObject().put("ok", true).put("paused", true).toString())
+      }
+
+      method == "POST" && path == "/v1/audio/music/resume" -> {
+        resumeMusicPlayback()
+        writeJson(out, 200, "OK", JSONObject().put("ok", true).put("paused", false).toString())
+      }
+
+      method == "POST" && path == "/v1/audio/music/volume" -> {
+        handleMusicVolume(bodyBytes, queryStr, out)
+      }
+
+      method == "GET" && path == "/v1/audio/music/status" -> {
+        handleMusicStatus(out)
       }
 
       else -> {
@@ -867,9 +915,319 @@ class LanApiServer(
     writeJson(out, 200, "OK", resp.toString())
   }
 
+
+  // ============================================================================
+  //  NATIVE ANDROID AUDIO SPEAKER (v6: Voice via AudioTrack + Music via MediaPlayer)
+  // ============================================================================
+
+  private fun parseQueryParam(query: String, key: String): String? {
+    if (query.isEmpty()) return null
+    for (pair in query.split('&')) {
+      val idx = pair.indexOf('=')
+      if (idx > 0 && pair.substring(0, idx).equals(key, ignoreCase = true)) {
+        return pair.substring(idx + 1)
+      }
+    }
+    return null
+  }
+
+  private fun updateMusicGainLocked() {
+    val mp = musicPlayer ?: return
+    val gain = if (voicePlayingCount > 0) (musicVolume * 0.22f) else musicVolume
+    val clamped = gain.coerceIn(0f, 1f)
+    runCatching { mp.setVolume(clamped, clamped) }
+  }
+
+  private fun stopMusicPlayback() {
+    synchronized(musicLock) {
+      musicPaused = false
+      val mp = musicPlayer
+      musicPlayer = null
+      if (mp != null) {
+        runCatching { if (mp.isPlaying) mp.stop() }
+        runCatching { mp.reset() }
+        runCatching { mp.release() }
+      }
+    }
+  }
+
+  private fun pauseMusicPlayback() {
+    synchronized(musicLock) {
+      val mp = musicPlayer ?: return
+      runCatching {
+        if (mp.isPlaying) {
+          mp.pause()
+          musicPaused = true
+        }
+      }
+    }
+  }
+
+  private fun resumeMusicPlayback() {
+    synchronized(musicLock) {
+      val mp = musicPlayer ?: return
+      runCatching {
+        if (musicPaused) {
+          updateMusicGainLocked()
+          mp.start()
+          musicPaused = false
+        }
+      }
+    }
+  }
+
+  private fun handleMusicVolume(bodyBytes: ByteArray, query: String, out: OutputStream) {
+    var vol = parseQueryParam(query, "volume")?.toFloatOrNull()
+    if (vol == null && bodyBytes.isNotEmpty()) {
+      runCatching {
+        val j = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        if (j.has("volume")) vol = j.getDouble("volume").toFloat()
+      }
+    }
+    val v = (vol ?: musicVolume).let { if (it > 1.5f) it / 100f else it }.coerceIn(0f, 1f)
+    synchronized(musicLock) {
+      musicVolume = v
+      updateMusicGainLocked()
+    }
+    writeJson(out, 200, "OK", JSONObject().put("ok", true).put("volume", v.toDouble()).toString())
+  }
+
+  private fun handleMusicStatus(out: OutputStream) {
+    var playing = false
+    var posMs = 0
+    var durMs = 0
+    var paused = false
+    synchronized(musicLock) {
+      paused = musicPaused
+      val mp = musicPlayer
+      if (mp != null) {
+        playing = runCatching { mp.isPlaying }.getOrDefault(false)
+        posMs = runCatching { mp.currentPosition }.getOrDefault(0)
+        durMs = runCatching { mp.duration }.getOrDefault(0)
+      }
+    }
+    val resp = JSONObject().apply {
+      put("ok", true)
+      put("playing", playing)
+      put("paused", paused)
+      put("position_ms", posMs)
+      put("duration_ms", durMs)
+      put("volume", musicVolume.toDouble())
+    }
+    writeJson(out, 200, "OK", resp.toString())
+  }
+
+  private fun handleMusicPlay(bodyBytes: ByteArray, contentType: String, query: String, out: OutputStream) {
+    var vol = parseQueryParam(query, "volume")?.toFloatOrNull()
+    var seekMs = parseQueryParam(query, "seek_ms")?.toIntOrNull() ?: 0
+    var streamUrl: String? = null
+
+    if (contentType.contains("application/json")) {
+      try {
+        val j = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        streamUrl = j.optString("url", "").trim().ifEmpty { null }
+        if (j.has("volume")) vol = j.getDouble("volume").toFloat()
+        if (j.has("seek_ms")) seekMs = j.optInt("seek_ms", seekMs)
+      } catch (e: Exception) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "invalid JSON: ${e.message}").toString())
+        return
+      }
+    }
+
+    val v = (vol ?: musicVolume).let { if (it > 1.5f) it / 100f else it }.coerceIn(0.05f, 1f)
+    val musicFile = File(ctx.cacheDir, "lan_music_current.audio")
+
+    if (streamUrl == null) {
+      if (bodyBytes.size < 1024) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "audio payload too small").toString())
+        return
+      }
+      try {
+        FileOutputStream(musicFile).use { it.write(bodyBytes) }
+      } catch (e: Exception) {
+        writeJson(out, 500, "Internal Server Error", JSONObject().put("error", "write failed: ${e.message}").toString())
+        return
+      }
+    }
+
+    stopMusicPlayback()
+
+    try {
+      val mp = MediaPlayer().apply {
+        setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        )
+        if (streamUrl != null) {
+          setDataSource(streamUrl)
+        } else {
+          setDataSource(musicFile.absolutePath)
+        }
+        prepare()
+        setOnCompletionListener { player ->
+          synchronized(musicLock) {
+            if (musicPlayer === player) {
+              musicPlayer = null
+              musicPaused = false
+            }
+          }
+          runCatching { player.release() }
+          Log.i(TAG, "LAN music playback completed")
+        }
+        setOnErrorListener { player, what, extra ->
+          Log.w(TAG, "LAN music MediaPlayer error: what=$what extra=$extra")
+          synchronized(musicLock) {
+            if (musicPlayer === player) {
+              musicPlayer = null
+              musicPaused = false
+            }
+          }
+          runCatching { player.release() }
+          true
+        }
+      }
+      val durMs = runCatching { mp.duration }.getOrDefault(0)
+      synchronized(musicLock) {
+        musicVolume = v
+        musicPaused = false
+        musicPlayer = mp
+        updateMusicGainLocked()
+        if (seekMs > 0 && (durMs <= 0 || seekMs < durMs - 1000)) {
+          runCatching { mp.seekTo(seekMs) }
+        }
+        mp.start()
+      }
+      Log.i(TAG, "LAN music started (bytes=${bodyBytes.size}, dur=${durMs}ms, vol=$v)")
+      writeJson(
+        out,
+        200,
+        "OK",
+        JSONObject().put("ok", true).put("playing", true).put("duration_ms", durMs).toString(),
+      )
+    } catch (e: Exception) {
+      Log.e(TAG, "LAN music play failed", e)
+      writeJson(
+        out,
+        500,
+        "Internal Server Error",
+        JSONObject().put("error", "MediaPlayer failed: ${e.message}").toString(),
+      )
+    }
+  }
+
+  private fun parseWavHeader(raw: ByteArray): Triple<Int, Int, Int> {
+    // Returns Triple(sampleRate, channels, pcmDataOffset)
+    if (raw.size >= 44 &&
+      raw[0] == 'R'.code.toByte() && raw[1] == 'I'.code.toByte() &&
+      raw[2] == 'F'.code.toByte() && raw[3] == 'F'.code.toByte()
+    ) {
+      val channels = ((raw[22].toInt() and 0xFF) or ((raw[23].toInt() and 0xFF) shl 8)).coerceIn(1, 2)
+      val sampleRate = ((raw[24].toInt() and 0xFF)
+        or ((raw[25].toInt() and 0xFF) shl 8)
+        or ((raw[26].toInt() and 0xFF) shl 16)
+        or ((raw[27].toInt() and 0xFF) shl 24)).coerceIn(8000, 48000)
+      var pos = 12
+      while (pos + 8 <= raw.size) {
+        val id = String(raw, pos, 4, Charsets.ISO_8859_1)
+        val sz = (raw[pos + 4].toInt() and 0xFF) or
+          ((raw[pos + 5].toInt() and 0xFF) shl 8) or
+          ((raw[pos + 6].toInt() and 0xFF) shl 16) or
+          ((raw[pos + 7].toInt() and 0xFF) shl 24)
+        if (id == "data") {
+          return Triple(sampleRate, channels, pos + 8)
+        }
+        if (sz < 0) break
+        pos += 8 + sz
+      }
+      return Triple(sampleRate, channels, 44)
+    }
+    return Triple(24000, 1, 0)
+  }
+
+  private fun playVoiceWavSync(wavBytes: ByteArray, vol: Float) {
+    val (sampleRate, channels, offset) = parseWavHeader(wavBytes)
+    val pcmLen = wavBytes.size - offset
+    if (pcmLen <= 32) return
+
+    synchronized(musicLock) {
+      voicePlayingCount += 1
+      updateMusicGainLocked()
+    }
+    try {
+      synchronized(voiceLock) {
+        val chMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(4096)
+        val track = AudioTrack.Builder()
+          .setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_MEDIA)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build()
+          )
+          .setAudioFormat(
+            AudioFormat.Builder()
+              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+              .setSampleRate(sampleRate)
+              .setChannelMask(chMask)
+              .build()
+          )
+          .setBufferSizeInBytes(minBuf * 2)
+          .setTransferMode(AudioTrack.MODE_STREAM)
+          .build()
+        try {
+          val g = vol.coerceIn(0.05f, 1f)
+          track.setVolume(g)
+          track.play()
+          var pos = offset
+          while (pos < wavBytes.size && running.get()) {
+            val chunk = minOf(8192, wavBytes.size - pos)
+            val written = track.write(wavBytes, pos, chunk)
+            if (written <= 0) break
+            pos += written
+          }
+          runCatching { track.stop() }
+        } finally {
+          runCatching { track.release() }
+        }
+      }
+    } finally {
+      synchronized(musicLock) {
+        voicePlayingCount = (voicePlayingCount - 1).coerceAtLeast(0)
+        updateMusicGainLocked()
+      }
+    }
+  }
+
+  private fun handleAudioPlay(bodyBytes: ByteArray, contentType: String, query: String, out: OutputStream) {
+    var vol = parseQueryParam(query, "volume")?.toFloatOrNull() ?: 1.0f
+    val wavBytes: ByteArray
+    if (contentType.contains("application/json")) {
+      try {
+        val j = JSONObject(String(bodyBytes, Charsets.UTF_8))
+        val b64 = j.optString("audio_base64", j.optString("audio", ""))
+        wavBytes = decodeBase64Payload(b64) ?: ByteArray(0)
+        if (j.has("volume")) vol = j.getDouble("volume").toFloat()
+      } catch (e: Exception) {
+        writeJson(out, 400, "Bad Request", JSONObject().put("error", "invalid JSON: ${e.message}").toString())
+        return
+      }
+    } else {
+      wavBytes = bodyBytes
+    }
+    if (wavBytes.size < 44) {
+      writeJson(out, 400, "Bad Request", JSONObject().put("error", "WAV/PCM audio payload required").toString())
+      return
+    }
+    val g = (if (vol > 1.5f) vol / 100f else vol).coerceIn(0.05f, 1f)
+    Thread({ runCatching { playVoiceWavSync(wavBytes, g) } }, "gallery-voice-play").apply { isDaemon = true }.start()
+    writeJson(out, 200, "OK", JSONObject().put("ok", true).put("bytes", wavBytes.size).toString())
+  }
+
   companion object {
     private const val TAG = "GalleryLanApi"
-    const val API_VERSION = "v5-multimodal"
+    const val API_VERSION = "v6-multimodal-speaker"
     const val DEFAULT_PORT = 8770
 
     fun detectLanIp(): String? {
