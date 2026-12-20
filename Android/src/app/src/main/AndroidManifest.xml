@@ -28,11 +28,13 @@
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="com.google.android.apps.aicore.service.BIND_SERVICE" />
 
     <!-- Additional permission required for push notification handling -->
@@ -200,7 +202,11 @@
         <service
             android:name=".api.LanApiService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local LAN HTTP API server for on-device LLM inference and audio playback" />
+        </service>
     </application>
 
     <!-- Speech recognition and text-to-speech engines and the XR glasses service used by speech and XR Language Teacher. -->
@@ -209,10 +215,10 @@
             <action android:name="android.speech.RecognitionService" />
         </intent>
         <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
+            <action android:name="android.speech.tts.engine.INSTALL_TTS_DATA" />
         </intent>
         <intent>
-            <action android:name="android.speech.tts.engine.INSTALL_TTS_DATA" />
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
         <package android:name="com.google.android.tts" />
         <package android:name="com.google.android.glasses.core" />

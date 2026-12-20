@@ -19,17 +19,23 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.google.ai.edge.gallery.api.LanApiService
 import dagger.hilt.android.EntryPointAccessors
 
 /**
- * Reschedules all notifications after the device boots up.
+ * Reschedules all notifications and auto-starts LanApiService after the device boots up.
  *
  * This receiver is triggered by the ACTION_BOOT_COMPLETED broadcast.
  */
 class BootReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-      Log.d(TAG, "Boot completed received, rescheduling notifications")
+      Log.d(TAG, "Boot completed received, rescheduling notifications & starting LAN API")
+      try {
+        LanApiService.start(context.applicationContext)
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to auto-start LanApiService on boot", e)
+      }
       try {
         val entryPoint =
           EntryPointAccessors.fromApplication(

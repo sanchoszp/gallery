@@ -135,7 +135,7 @@ class MainActivity : ComponentActivity(), VirtualDevicePermissionsHost {
       }
 
       @OptIn(ExperimentalApi::class)
-      ExperimentalFlags.enableBenchmark = false
+      ExperimentalFlags.enableBenchmark = true
 
       contentSet = true
     }
