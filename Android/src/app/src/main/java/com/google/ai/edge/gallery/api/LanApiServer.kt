@@ -150,7 +150,11 @@ class LanApiServer(
     return s.localPort
   }
 
-  fun warmupAsync(requestedModel: String? = null, maxNumTokens: Int = DEFAULT_CONTEXT_TOKENS) {
+  fun warmupAsync(
+    requestedModel: String? = null,
+    maxNumTokens: Int = DEFAULT_CONTEXT_TOKENS,
+    activationPref: String? = null,
+  ) {
     Thread({
       try {
         val modelFile = pickModelFile(requestedModel)
@@ -160,7 +164,7 @@ class LanApiServer(
         }
         val t0 = System.currentTimeMillis()
         synchronized(engineLock) {
-          getOrLoadEngine(modelFile, useCpu = false, maxNumTokens = maxNumTokens)
+          getOrLoadEngine(modelFile, useCpu = false, maxNumTokens = maxNumTokens, activationPref = activationPref)
         }
         val dt = System.currentTimeMillis() - t0
         Log.i(TAG, "Warmup complete: ${modelFile.name} ready in ${dt}ms (ctx=$activeMaxTokens, spec=$activeSpeculative)")
@@ -280,9 +284,28 @@ class LanApiServer(
   )
 
   @OptIn(ExperimentalApi::class)
-  private fun getOrLoadEngine(modelFile: File, useCpu: Boolean, maxNumTokens: Int): Engine {
+  private fun getOrLoadEngine(
+    modelFile: File,
+    useCpu: Boolean,
+    maxNumTokens: Int,
+    activationPref: String? = null,
+  ): Engine {
     val wantBackend = if (useCpu) "cpu" else "gpu"
-    if (activeEngine != null && activeModelPath == modelFile.absolutePath && activeBackendName == wantBackend) {
+    val normAct = activationPref?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+    val wantFp32 = normAct == "fp32" || normAct == "float32"
+    val wantFp16 = normAct == "fp16" || normAct == "float16" || normAct == "default"
+    val activationMatches = when {
+      useCpu -> true
+      wantFp32 -> activeActivationType == "float32"
+      wantFp16 -> activeActivationType != "float32"
+      else -> true
+    }
+    if (
+      activeEngine != null &&
+      activeModelPath == modelFile.absolutePath &&
+      activeBackendName == wantBackend &&
+      activationMatches
+    ) {
       return activeEngine!!
     }
     clearCachedSessionLocked()
@@ -312,14 +335,25 @@ class LanApiServer(
     val contextLadder = if (desiredTokens > 8192) listOf(desiredTokens, 8192) else listOf(desiredTokens)
 
     val attempts = if (!useCpu) {
-      listOf(
-        InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
-        InitAttempt("gpu+vision+audio+default", Backend.GPU(), Backend.CPU(), 4, null, "default"),
-        InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
-        InitAttempt("gpu+vision+default", Backend.GPU(), null, 4, null, "default"),
-        InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
-        InitAttempt("gpu+text+default", null, null, null, null, "default"),
-      )
+      if (wantFp32) {
+        listOf(
+          InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
+          InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
+          InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
+          InitAttempt("gpu+vision+fp16", Backend.GPU(), null, 4, null, "default(fp16)"),
+          InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
+          InitAttempt("gpu+text+fp16", null, null, null, null, "default(fp16)"),
+        )
+      } else {
+        listOf(
+          InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
+          InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
+          InitAttempt("gpu+vision+fp16", Backend.GPU(), null, 4, null, "default(fp16)"),
+          InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
+          InitAttempt("gpu+text+fp16", null, null, null, null, "default(fp16)"),
+          InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
+        )
+      }
     } else {
       listOf(
         InitAttempt("cpu+vision+audio", Backend.CPU(), Backend.CPU(), 4, null, "default"),
@@ -700,6 +734,7 @@ class LanApiServer(
         method == "POST" && path == "/warmup" -> {
           var reqModel: String? = null
           var reqCtx = DEFAULT_CONTEXT_TOKENS
+          var reqAct: String? = null
           if (bodyBytes.isNotEmpty()) {
             runCatching {
               val j = JSONObject(String(bodyBytes, Charsets.UTF_8))
@@ -707,10 +742,11 @@ class LanApiServer(
               if (j.has("max_context_tokens")) {
                 reqCtx = j.optInt("max_context_tokens", DEFAULT_CONTEXT_TOKENS)
               }
+              reqAct = j.optString("activation", "").ifBlank { null }
             }
           }
-          warmupAsync(reqModel, reqCtx)
-          writeJson(out, 200, "OK", JSONObject().put("ok", true).put("warming_up", true).toString(), keepAlive)
+          warmupAsync(reqModel, reqCtx, reqAct)
+          writeJson(out, 200, "OK", JSONObject().put("ok", true).put("warming_up", true).put("activation", reqAct ?: "default(fp16)").toString(), keepAlive)
         }
 
         method == "POST" && path == "/unload" -> {
@@ -1196,11 +1232,13 @@ class LanApiServer(
     val sessionId = req.optString("session_id", "").trim()
     val resetRequested = req.optBoolean("reset_session", false)
     val lowId = sessionId.lowercase(Locale.US)
+    val requestedActivation = req.optString("activation", "").trim().ifEmpty { null }
     val isEphemeral = req.optBoolean("ephemeral", false) ||
       sessionId.isEmpty() ||
       lowId.startsWith("bg_") ||
       lowId.startsWith("ephemeral_") ||
-      lowId.startsWith("oneshot_")
+      lowId.startsWith("oneshot_") ||
+      lowId.contains("thought_stream")
 
     val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
     val createdSec = System.currentTimeMillis() / 1000L
@@ -1220,7 +1258,7 @@ class LanApiServer(
 
     try {
       synchronized(engineLock) {
-        val engine = getOrLoadEngine(modelFile, useCpu = useCpu, maxNumTokens = contextSize)
+        val engine = getOrLoadEngine(modelFile, useCpu = useCpu, maxNumTokens = contextSize, activationPref = requestedActivation)
 
         if (lastTurn.imagesEncoded.isNotEmpty() && !activeVision) {
           writeJson(
@@ -1843,7 +1881,7 @@ class LanApiServer(
 
   companion object {
     private const val TAG = "GalleryLanApi"
-    const val API_VERSION = "v7-sophia-turbo"
+    const val API_VERSION = "v7.2-sophia-turbo"
     const val DEFAULT_PORT = 8770
     const val DEFAULT_CONTEXT_TOKENS = 12288
     const val MIN_CONTEXT_TOKENS = 1024
