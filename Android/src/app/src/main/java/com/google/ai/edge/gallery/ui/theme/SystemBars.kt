@@ -18,6 +18,7 @@ package com.google.ai.edge.gallery.ui.theme
 
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.view.Window
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -43,12 +44,14 @@ object SystemBars {
     WindowCompat.setDecorFitsSystemWindows(window, false)
     clearLegacySystemBarScrims(window)
     val attrs = window.attributes
-    if (
-      attrs.layoutInDisplayCutoutMode !=
+    val targetCutoutMode =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-    ) {
-      attrs.layoutInDisplayCutoutMode =
-        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    if (attrs.layoutInDisplayCutoutMode != targetCutoutMode) {
+      attrs.layoutInDisplayCutoutMode = targetCutoutMode
       window.attributes = attrs
     }
     // Fix for three-button nav not properly going edge-to-edge.
@@ -68,8 +71,10 @@ object SystemBars {
   fun applySystemBarsAppearance(window: Window, useDarkTheme: Boolean) {
     // Ensure the decor view exists so PhoneWindow returns a non-null InsetsController.
     window.decorView
-    val appearance = if (useDarkTheme) 0 else SYSTEM_BARS_LIGHT_APPEARANCE_MASK
-    window.insetsController?.setSystemBarsAppearance(appearance, SYSTEM_BARS_LIGHT_APPEARANCE_MASK)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val appearance = if (useDarkTheme) 0 else SYSTEM_BARS_LIGHT_APPEARANCE_MASK
+      window.insetsController?.setSystemBarsAppearance(appearance, SYSTEM_BARS_LIGHT_APPEARANCE_MASK)
+    }
   }
 
   // statusBarColor, navigationBarColor, and isStatusBarContrastEnforced are deprecated in API 35+

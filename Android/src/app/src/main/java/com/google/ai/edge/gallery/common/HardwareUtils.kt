@@ -25,7 +25,7 @@ object HardwareUtils {
   fun isOldMaliGpu(
     hardware: String = Build.HARDWARE,
     board: String = Build.BOARD,
-    socModel: String = Build.SOC_MODEL,
+    socModel: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else "",
     device: String = Build.DEVICE,
     model: String = Build.MODEL,
   ): Boolean {
@@ -50,7 +50,7 @@ object HardwareUtils {
   fun isTensorG3OrHigher(
     hardware: String = Build.HARDWARE,
     board: String = Build.BOARD,
-    socModel: String = Build.SOC_MODEL,
+    socModel: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else "",
     device: String = Build.DEVICE,
     model: String = Build.MODEL,
   ): Boolean {
