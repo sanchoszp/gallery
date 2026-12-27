@@ -409,6 +409,12 @@ class LanApiServer(
           val e = Engine(cfg)
           try {
             e.initialize()
+            // LiteRT-LM validates missing vision/audio subgraphs (e.g. tf_lite_audio_encoder_hw)
+            // lazily on createConversation(), not during initialize(). Probe once here so models
+            // without audio/vision automatically fall back to vision-only or text-only attempts.
+            if (a.vision != null || a.audio != null) {
+              e.createConversation(ConversationConfig()).close()
+            }
           } catch (initEx: Exception) {
             runCatching { e.close() }
             throw initEx
