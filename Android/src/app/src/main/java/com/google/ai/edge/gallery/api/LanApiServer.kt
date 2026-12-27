@@ -276,6 +276,8 @@ class LanApiServer(
 
   private data class InitAttempt(
     val label: String,
+    val mainBackend: Backend,
+    val backendName: String,
     val vision: Backend?,
     val audio: Backend?,
     val maxImages: Int?,
@@ -290,12 +292,28 @@ class LanApiServer(
     maxNumTokens: Int,
     activationPref: String? = null,
   ): Engine {
-    val wantBackend = if (useCpu) "cpu" else "gpu"
+    val modelLow = modelFile.name.lowercase(Locale.US)
     val normAct = activationPref?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+    val preferNpu = !useCpu && (
+      normAct == "npu" ||
+      modelLow.contains("npu") ||
+      modelLow.contains("qnn") ||
+      modelLow.contains("sm8550") ||
+      modelLow.contains("sm8650") ||
+      modelLow.contains("sm8750") ||
+      modelLow.contains("sm8850") ||
+      modelLow.contains("qualcomm") ||
+      modelLow.contains("htp")
+    )
+    val wantBackend = when {
+      useCpu -> "cpu"
+      preferNpu -> "npu"
+      else -> "gpu"
+    }
     val wantFp32 = normAct == "fp32" || normAct == "float32"
     val wantFp16 = normAct == "fp16" || normAct == "float16" || normAct == "default"
     val activationMatches = when {
-      useCpu -> true
+      useCpu || preferNpu -> true
       wantFp32 -> activeActivationType == "float32"
       wantFp16 -> activeActivationType != "float32"
       else -> true
@@ -327,38 +345,48 @@ class LanApiServer(
       false
     }
 
-    val backend = if (useCpu) Backend.CPU() else Backend.GPU()
     val cacheDir = ctx.getExternalFilesDir(null)?.absolutePath ?: ctx.cacheDir.absolutePath
+    val nativeLibDir = ctx.applicationInfo.nativeLibraryDir
 
     // Never lock the engine to a tiny 4096 context just because STT/bg_worker arrived first.
     val desiredTokens = maxOf(maxNumTokens, 8192).coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
     val contextLadder = if (desiredTokens > 8192) listOf(desiredTokens, 8192) else listOf(desiredTokens)
 
-    val attempts = if (!useCpu) {
-      if (wantFp32) {
-        listOf(
-          InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
-          InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
-          InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
-          InitAttempt("gpu+vision+fp16", Backend.GPU(), null, 4, null, "default(fp16)"),
-          InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
-          InitAttempt("gpu+text+fp16", null, null, null, null, "default(fp16)"),
-        )
-      } else {
-        listOf(
-          InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
-          InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
-          InitAttempt("gpu+vision+fp16", Backend.GPU(), null, 4, null, "default(fp16)"),
-          InitAttempt("gpu+vision+fp32", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
-          InitAttempt("gpu+text+fp16", null, null, null, null, "default(fp16)"),
-          InitAttempt("gpu+text+fp32", null, null, null, ActivationDataType.FLOAT32, "float32"),
-        )
-      }
+    val gpuAttempts = if (wantFp32) {
+      listOf(
+        InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), "gpu", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), "gpu", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
+        InitAttempt("gpu+vision+fp32", Backend.GPU(), "gpu", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+vision+fp16", Backend.GPU(), "gpu", Backend.GPU(), null, 4, null, "default(fp16)"),
+        InitAttempt("gpu+text+fp32", Backend.GPU(), "gpu", null, null, null, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+text+fp16", Backend.GPU(), "gpu", null, null, null, null, "default(fp16)"),
+      )
     } else {
       listOf(
-        InitAttempt("cpu+vision+audio", Backend.CPU(), Backend.CPU(), 4, null, "default"),
-        InitAttempt("cpu+text", null, null, null, null, "default"),
+        InitAttempt("gpu+vision+audio+fp16", Backend.GPU(), "gpu", Backend.GPU(), Backend.CPU(), 4, null, "default(fp16)"),
+        InitAttempt("gpu+vision+audio+fp32", Backend.GPU(), "gpu", Backend.GPU(), Backend.CPU(), 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+vision+fp16", Backend.GPU(), "gpu", Backend.GPU(), null, 4, null, "default(fp16)"),
+        InitAttempt("gpu+vision+fp32", Backend.GPU(), "gpu", Backend.GPU(), null, 4, ActivationDataType.FLOAT32, "float32"),
+        InitAttempt("gpu+text+fp16", Backend.GPU(), "gpu", null, null, null, null, "default(fp16)"),
+        InitAttempt("gpu+text+fp32", Backend.GPU(), "gpu", null, null, null, ActivationDataType.FLOAT32, "float32"),
       )
+    }
+
+    val attempts = when {
+      useCpu -> listOf(
+        InitAttempt("cpu+vision+audio", Backend.CPU(), "cpu", Backend.CPU(), Backend.CPU(), 4, null, "default"),
+        InitAttempt("cpu+text", Backend.CPU(), "cpu", null, null, null, null, "default"),
+      )
+      preferNpu -> {
+        val npu = Backend.NPU(nativeLibraryDir = nativeLibDir)
+        listOf(
+          InitAttempt("npu+vision(gpu)+audio", npu, "npu", Backend.GPU(), Backend.CPU(), 4, null, "npu"),
+          InitAttempt("npu+vision(npu)+audio", npu, "npu", npu, Backend.CPU(), 4, null, "npu"),
+          InitAttempt("npu+vision(gpu)", npu, "npu", Backend.GPU(), null, 4, null, "npu"),
+          InitAttempt("npu+text", npu, "npu", null, null, null, null, "npu"),
+        ) + gpuAttempts
+      }
+      else -> gpuAttempts
     }
 
     var lastErr: Exception? = null
@@ -368,7 +396,7 @@ class LanApiServer(
           Log.i(TAG, "Trying ${modelFile.name} [${a.label}] (maxNumTokens=$ctxTokens, speculative=$supportsSpeculative)...")
           val cfg = EngineConfig(
             modelPath = modelFile.absolutePath,
-            backend = backend,
+            backend = a.mainBackend,
             visionBackend = a.vision,
             audioBackend = a.audio,
             maxNumTokens = ctxTokens,
@@ -392,7 +420,7 @@ class LanApiServer(
           activeEngine = e
           activeModelPath = modelFile.absolutePath
           activeModelName = modelFile.name
-          activeBackendName = wantBackend
+          activeBackendName = a.backendName
           activeSpeculative = supportsSpeculative
           activeActivationType = a.actLabel
           activeVision = a.vision != null

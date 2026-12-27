@@ -66,7 +66,12 @@ android {
     compose = true
     buildConfig = true
   }
-  packaging { jniLibs { pickFirsts.add("**/liblitertlm_jni.so") } }
+  packaging {
+    jniLibs {
+      pickFirsts.add("**/liblitertlm_jni.so")
+      useLegacyPackaging = true
+    }
+  }
 }
 
 kotlin {
