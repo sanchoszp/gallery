@@ -115,6 +115,7 @@ class LanApiServer(
   @Volatile private var activeAudio: Boolean = false
   @Volatile private var activeMaxImages: Int = 0
   @Volatile private var activeMaxTokens: Int = 0
+  @Volatile private var lastInitError: String? = null
 
   // Active in-flight conversation reference for lock-free barge-in cancellation
   @Volatile private var inFlightConv: Conversation? = null
@@ -348,9 +349,21 @@ class LanApiServer(
     val cacheDir = ctx.getExternalFilesDir(null)?.absolutePath ?: ctx.cacheDir.absolutePath
     val nativeLibDir = ctx.applicationInfo.nativeLibraryDir
 
-    // Never lock the engine to a tiny 4096 context just because STT/bg_worker arrived first.
-    val desiredTokens = maxOf(maxNumTokens, 8192).coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
-    val contextLadder = if (desiredTokens > 8192) listOf(desiredTokens, 8192) else listOf(desiredTokens)
+    // For AOT Qualcomm NPU models (e.g. ctx4096), compiled KV-cache length is fixed;
+    // passing maxNumTokens > compiled cache fails NPU init.
+    val explicitCtxMatch = Regex("ctx(\\d{4,5})").find(modelLow)
+    val explicitCtx = explicitCtxMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val desiredTokens = when {
+      explicitCtx != null -> explicitCtx.coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+      preferNpu -> maxNumTokens.coerceIn(MIN_CONTEXT_TOKENS, 4096)
+      else -> maxOf(maxNumTokens, 8192).coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+    }
+    val contextLadder = when {
+      explicitCtx != null -> listOf(desiredTokens)
+      preferNpu -> listOf(desiredTokens, 4096).distinct()
+      desiredTokens > 8192 -> listOf(desiredTokens, 8192)
+      else -> listOf(desiredTokens)
+    }
 
     val gpuAttempts = if (wantFp32) {
       listOf(
@@ -384,7 +397,7 @@ class LanApiServer(
           InitAttempt("npu+vision(npu)+audio", npu, "npu", npu, Backend.CPU(), 4, null, "npu"),
           InitAttempt("npu+vision(gpu)", npu, "npu", Backend.GPU(), null, 4, null, "npu"),
           InitAttempt("npu+text", npu, "npu", null, null, null, null, "npu"),
-        ) + gpuAttempts
+        )
       }
       else -> gpuAttempts
     }
@@ -433,6 +446,7 @@ class LanApiServer(
           activeAudio = a.audio != null
           activeMaxImages = a.maxImages ?: 0
           activeMaxTokens = ctxTokens
+          lastInitError = null
           Log.i(
             TAG,
             "Loaded ${modelFile.name} [${a.label}] (ctx=$ctxTokens, vision=$activeVision, audio=$activeAudio, activation=$activeActivationType, speculative=$activeSpeculative)",
@@ -440,6 +454,7 @@ class LanApiServer(
           return e
         } catch (e: Exception) {
           lastErr = e
+          lastInitError = "[${a.label} @ $ctxTokens] ${e.message}"
           Log.w(TAG, "Init [${a.label} @ $ctxTokens] failed: ${e.message}")
         }
       }
@@ -926,6 +941,7 @@ class LanApiServer(
       put("charging", charging)
       put("thermal_status", thermalStatus)
       put("avail_ram_mb", availRamMb)
+      put("last_init_error", lastInitError ?: JSONObject.NULL)
       put("available_models", arr)
     }
     writeJson(out, 200, "OK", resp.toString(), keepAlive)
