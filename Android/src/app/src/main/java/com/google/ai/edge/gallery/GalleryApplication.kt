@@ -18,6 +18,8 @@ package com.google.ai.edge.gallery
 
 import android.app.Application
 import android.os.Process
+import android.system.Os
+import android.util.Log
 import com.google.ai.edge.gallery.data.DataStoreRepository
 import com.google.ai.edge.gallery.notifications.NotificationScheduleManager
 import com.google.ai.edge.gallery.services.tts.TtsMemoryTrimCallbacks
@@ -41,6 +43,26 @@ class GalleryApplication : Application() {
       return
     }
     super.onCreate()
+    // Configure Hexagon cDSP search path for Qualcomm QNN HTP skel libraries (V73/V75/V79/V81).
+    runCatching {
+      val nativeLibDir = applicationInfo.nativeLibraryDir
+      val existing = Os.getenv("ADSP_LIBRARY_PATH") ?: ""
+      val adspPath =
+        listOf(
+            nativeLibDir,
+            "/vendor/dsp/cdsp",
+            "/vendor/lib/rfsa/adsp",
+            "/system/lib/rfsa/adsp",
+            existing,
+          )
+          .filter { it.isNotBlank() }
+          .distinct()
+          .joinToString(";")
+      Os.setenv("ADSP_LIBRARY_PATH", adspPath, true)
+      Log.i("GalleryApplication", "ADSP_LIBRARY_PATH=$adspPath")
+    }.onFailure { e ->
+      Log.w("GalleryApplication", "Failed to set ADSP_LIBRARY_PATH: ${e.message}")
+    }
     registerComponentCallbacks(ttsMemoryTrimCallbacks)
     // Initialize the notification schedule manager to load the scheduled notifications from the
     // disk.

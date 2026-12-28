@@ -2887,6 +2887,10 @@ constructor(
   }
 
   private fun createModelFromImportedModelInfo(info: ImportedModel): Model {
+    val lowerFileName = info.fileName.lowercase()
+    val isNpuModelFile =
+      listOf("sm8550", "sm8650", "sm8750", "sm8850", "qualcomm", "hexagon", "_npu", "-npu")
+        .any { lowerFileName.contains(it) }
     val accelerators: MutableList<Accelerator> =
       info.llmConfig.compatibleAcceleratorsList
         .mapNotNull { acceleratorLabel ->
@@ -2900,7 +2904,15 @@ constructor(
         }
         .toMutableList()
         .apply {
-          if (!contains(Accelerator.GPU)) add(0, Accelerator.GPU)
+          if (isNpuModelFile) {
+            remove(Accelerator.NPU)
+            add(0, Accelerator.NPU)
+          }
+          if (!contains(Accelerator.NPU) || firstOrNull() != Accelerator.NPU) {
+            if (!contains(Accelerator.GPU)) add(0, Accelerator.GPU)
+          } else {
+            if (!contains(Accelerator.GPU)) add(Accelerator.GPU)
+          }
           if (!contains(Accelerator.CPU)) add(Accelerator.CPU)
         }
     val llmMaxToken = info.llmConfig.defaultMaxTokens.takeIf { it > 0 } ?: DEFAULT_MAX_TOKEN

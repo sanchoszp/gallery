@@ -1931,7 +1931,7 @@ class LanApiServer(
 
   companion object {
     private const val TAG = "GalleryLanApi"
-    const val API_VERSION = "v7.2-sophia-turbo"
+    const val API_VERSION = "v7.3-sophia-npu"
     const val DEFAULT_PORT = 8770
     const val DEFAULT_CONTEXT_TOKENS = 12288
     const val MIN_CONTEXT_TOKENS = 1024
