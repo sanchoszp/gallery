@@ -69,6 +69,10 @@ android {
   packaging {
     jniLibs {
       pickFirsts.add("**/liblitertlm_jni.so")
+      pickFirsts.add("**/libLiteRt*.so")
+      pickFirsts.add("**/libc++_shared.so")
+      excludes.add("**/libQnnDsp*.so")
+      excludes.add("**/libQnnGpu.so")
       useLegacyPackaging = true
     }
   }
@@ -101,6 +105,8 @@ dependencies {
   implementation(libs.androidx.security.crypto)
   implementation(libs.androidx.webkit)
   implementation(libs.litertlm)
+  implementation(libs.litert.npu.qualcomm)
+  implementation(libs.qualcomm.qnn.runtime)
   implementation(libs.commonmark)
   implementation(libs.richtext)
   implementation(libs.camerax.core)
