@@ -1,4 +1,4 @@
-name: Build AI Edge Gallery APK (OpenAI LAN API :8770 + Qualcomm NPU SM8550/SM8750)
+name: Build AI Edge Gallery APK (OpenAI LAN API :8770 + LiteRT-LM 0.21.0 + Qualcomm NPU 2.5.0)
 
 on:
   push:
@@ -8,19 +8,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: sm8550
-            label: "Snapdragon 8 Gen 2 (Ace 2 Pro)"
-            upstream_apk: "ai_edge_gallery_app_sm8550.apk"
-          - target: sm8750
-            label: "Snapdragon 8 Elite (Samsung S25)"
-            upstream_apk: "ai_edge_gallery_app_sm8750.apk"
-          - target: universal
-            label: "Universal CPU/GPU"
-            upstream_apk: ""
 
     steps:
       - name: Checkout repository
@@ -35,47 +22,13 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Inject Qualcomm QNN/HTP NPU native libraries (${{ matrix.target }})
-        if: matrix.upstream_apk != ''
-        run: |
-          set -euo pipefail
-          REL="https://github.com/google-ai-edge/gallery/releases/download/1.0.25"
-          TMPDIR="$(mktemp -d)"
-          echo "Downloading base and ${{ matrix.upstream_apk }} from upstream 1.0.25..."
-          curl -fSL "$REL/ai_edge_gallery_app.apk" -o "$TMPDIR/base.apk"
-          curl -fSL "$REL/${{ matrix.upstream_apk }}" -o "$TMPDIR/soc.apk"
-
-          python3 - "$TMPDIR/base.apk" "$TMPDIR/soc.apk" "Android/src/app/src/main/jniLibs/arm64-v8a" << 'PYEOF'
-          import sys, zipfile
-          from pathlib import Path
-
-          base_apk, soc_apk, out_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-          out_dir.mkdir(parents=True, exist_ok=True)
-
-          with zipfile.ZipFile(base_apk) as zb:
-              base_libs = {n for n in zb.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
-
-          extracted = []
-          with zipfile.ZipFile(soc_apk) as zs:
-              for name in sorted(zs.namelist()):
-                  if name.startswith("lib/arm64-v8a/") and name.endswith(".so") and name not in base_libs:
-                      fname = Path(name).name
-                      (out_dir / fname).write_bytes(zs.read(name))
-                      extracted.append((fname, (out_dir / fname).stat().st_size))
-
-          assert extracted, "No delta Qualcomm NPU .so libraries found!"
-          print(f"Extracted {len(extracted)} proprietary NPU libraries into {out_dir}:")
-          for fname, sz in extracted:
-              print(f"  - {fname} ({sz / (1024*1024):.2f} MiB)")
-          PYEOF
-
       - name: Install fixed debug keystore (update-in-place APK installs)
         run: |
           mkdir -p "$HOME/.android"
           cp .github/signing/debug.keystore "$HOME/.android/debug.keystore"
           ls -la "$HOME/.android/debug.keystore"
 
-      - name: Build Debug APK (${{ matrix.target }})
+      - name: Build Debug APK (LiteRT-LM 0.21.0 + Qualcomm NPU 2.5.0 SM8550/SM8750)
         working-directory: Android/src
         run: |
           chmod +x gradlew
@@ -84,12 +37,14 @@ jobs:
       - name: Rename and verify APK
         run: |
           SRC="$(ls Android/src/app/build/outputs/apk/debug/*.apk | head -n 1)"
-          OUT="Android/src/app/build/outputs/apk/debug/gallery-lan-api-1.0.25-${{ matrix.target }}.apk"
+          OUT="Android/src/app/build/outputs/apk/debug/gallery-lan-api-1.0.25-qualcomm-npu-0.21.0.apk"
           cp "$SRC" "$OUT"
           ls -lh "$OUT"
+          unzip -l "$OUT" | grep -E "libLiteRt|libQnnHtp" | head -n 25
 
-      - name: Upload APK artifact (${{ matrix.target }})
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gallery-lan-api-1.0.25-${{ matrix.target }}
-          path: Android/src/app/build/outputs/apk/debug/gallery-lan-api-1.0.25-${{ matrix.target }}.apk
+          name: gallery-lan-api-1.0.25-qualcomm-npu-0.21.0
+          path: Android/src/app/build/outputs/apk/debug/gallery-lan-api-1.0.25-qualcomm-npu-0.21.0.apk
+          retention-days: 30
